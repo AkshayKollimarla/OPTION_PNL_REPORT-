@@ -2437,7 +2437,6 @@ function SimulatorInner() {
                 { label: "Call PNL", value: live.call?.pnl, part: live.call },
                 { label: "Put PNL", value: live.put?.pnl, part: live.put },
                 { label: "Futures PNL", value: live.fut?.pnl, part: live.fut ? { live: live.fut.live, entry: null, qty: live.fut.qty } : null },
-                { label: "Net PNL", value: live.total, part: null, at: true },
               ].map((c) => (
                 <SummaryCard key={c.label} live label={c.label}
                   color={c.value == null ? undefined : c.value < 0 ? "red" : "green"}
@@ -2461,6 +2460,22 @@ function SimulatorInner() {
               ].map((c) => (
                 <SummaryCard key={c.label} live label={c.label} value={px(c.value)} sub={c.sub} />
               ))}
+
+              {/* Net last, and last for a reason beyond being the total.
+                  These cards flow in source order across a five-wide grid, so
+                  where each one lands is decided by how many come before it.
+                  With Net sitting after Futures PNL it took the first slot of
+                  the second row, pushing Live Call Spread under Put Spread
+                  and Live Put Spread under Call PNL -- every live price one
+                  column off from the entry it belongs to, which is exactly
+                  the pairing a reader is looking for. Moved to the end, the
+                  two live spreads fall under their own entry cards. */}
+              {canPoll && (live?.call || live?.put || live?.fut) && (
+                <SummaryCard live label="Net PNL"
+                  color={live.total == null ? undefined : live.total < 0 ? "red" : "green"}
+                  value={live.total == null ? "—" : fmtCcy(live.total)}
+                  sub={liveAt ? liveAt.toLocaleTimeString() : null} />
+              )}
 
               {canPoll && liveErr && (
                 <div className="rounded-xl border border-amber-200 bg-amber-50 p-4">
