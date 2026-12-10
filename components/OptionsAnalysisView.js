@@ -7,6 +7,7 @@ import StrategySelect from "./StrategySelect";
 import useDataVersion from "../lib/useDataVersion";
 import { strategyWindows, overlappingWindows, sharedBotDays } from "../lib/strategy-overlap";
 import { botAccountFor } from "../lib/bot-account";
+import { rotation, capitalForRange } from "../lib/capital";
 
 /* ── Formatters ─────────────────────────────────────────── */
 function pad(n) { return String(n).padStart(2, "0"); }
@@ -293,6 +294,14 @@ export default function OptionsAnalysis({ view = "analysis" }) {
   // re-runs against what you loaded, not against a half-edited form.
   const [appliedCum, setAppliedCum] = useState(null);
   // Bumped whenever the underlying data changes, to re-run whatever is loaded.
+  // The capital behind the book, as dated amounts. Loaded once and kept
+  // here rather than recomputed per render: it changes when someone records
+  // a change, not when the report is re-filtered.
+  const [capital, setCapital] = useState([]);
+  const [capErr, setCapErr] = useState(null);
+  const [capBusy, setCapBusy] = useState(false);
+  const [capForm, setCapForm] = useState({ effective_from: "", amount: "", note: "" });
+
   const [refreshTick, setRefreshTick] = useState(0);
   const [lastSynced, setLastSynced] = useState(null);
   // Set once the URL has been read, so the first render cannot overwrite the
@@ -640,6 +649,50 @@ export default function OptionsAnalysis({ view = "analysis" }) {
   }
 
   // The bot half, fetched for the applied filters — and again on every data
+  // The capital behind the book. Loaded once, and again whenever the data
+  // version moves, so an amount recorded in another tab shows up here.
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/capital", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((j) => { if (cancelled) return; if (j.error) throw new Error(j.error); setCapital(j.periods || []); })
+      .catch((e) => { if (!cancelled) setCapErr(e.message); });
+    return () => { cancelled = true; };
+  }, [refreshTick]);
+
+  /** Record an amount from a date, or revise the one already on that date. */
+  const saveCapital = useCallback(async () => {
+    setCapBusy(true); setCapErr(null);
+    try {
+      const res = await fetch("/api/capital", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(capForm),
+      });
+      const j = await res.json();
+      if (j.error) throw new Error(j.error);
+      setCapital(j.periods || []);
+      setCapForm({ effective_from: "", amount: "", note: "" });
+    } catch (e) { setCapErr(e.message); }
+    finally { setCapBusy(false); }
+  }, [capForm]);
+
+  const removeCapital = useCallback(async (p) => {
+    // The period before it runs on through the days it covered, because ends
+    // are derived rather than stored. Said plainly, since "delete" on a dated
+    // row could as easily mean "leave a gap here".
+    if (!window.confirm(
+      `Remove the ${fmtCcy(p.amount)} recorded from ${fmt(p.from)}?\n\n`
+      + `The amount before it carries on through those days instead.`)) return;
+    setCapBusy(true); setCapErr(null);
+    try {
+      const res = await fetch(`/api/capital?id=${encodeURIComponent(p.id)}`, { method: "DELETE" });
+      const j = await res.json();
+      if (j.error) throw new Error(j.error);
+      setCapital(j.periods || []);
+    } catch (e) { setCapErr(e.message); }
+    finally { setCapBusy(false); }
+  }, []);
+
   // change. A background refresh deliberately does NOT clear cumBot first:
   // the report stays on screen and simply updates in place, instead of
   // flickering away every time another tab saves.
@@ -1400,6 +1453,31 @@ export default function OptionsAnalysis({ view = "analysis" }) {
                 .reduce((a, b) => a + (b.investment || 0), 0);
               const totalDays = activeDays(allSpans, todayIdx).size;
               const totalApy = apyOf(totalOptPnl, totalInvestment, totalDays);
+
+              // How hard the capital worked: what every strategy put to work,
+              // against what there was to put to work.
+              //
+              // SUMMED here, where the column above averages, and the two are
+              // not in conflict. The column answers "how much stood behind a
+              // typical strategy on this coin", which is an average; this
+              // answers "how much went out of the door altogether", which is
+              // a total. Averaging here would report a fraction of a turn
+              // however busy the book had been.
+              //
+              // One entry per STRATEGY, from byStrategy, so a four-legged
+              // structure that records its figure on several legs is counted
+              // once. These rows are already filtered by the date range on
+              // screen -- they come from cumOpts -- so the rotation follows
+              // the filters without being told about them.
+              const capitalEntries = Object.values(optByToken).flatMap((b) =>
+                [...b.byStrategy.values()]
+                  .filter((st) => Number.isFinite(st.investment) && st.investment > 0)
+                  .map((st) => ({ amount: st.investment, day: st.entry })));
+
+              const rot = rotation(capitalEntries, capital,
+                { from: appliedCum?.from, to: appliedCum?.to });
+              const capNow = capitalForRange(capital,
+                { from: appliedCum?.from, to: appliedCum?.to });
               // Each bot account-and-symbol counts once, however many options
               // rows resolved onto it.
               const seenBotKeys = new Set();
@@ -1421,6 +1499,71 @@ export default function OptionsAnalysis({ view = "analysis" }) {
                     <SummaryCard label="Options PNL" value={fmtCcy(totalOptPnl)} colored />
                     <SummaryCard label="Combined PNL" value={fmtCcy(cumBot.totals.net_pnl + totalOptPnl)} colored big />
                   </div>
+
+                  {/* The capital, and how many times it was turned over. */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <SummaryCard
+                      label="Total Investment"
+                      value={capNow.amount != null ? fmtCcy(capNow.amount) : "—"}
+                      sub={capNow.amount == null
+                        ? "none recorded — add one below"
+                        : capNow.spans > 1
+                          ? `${fmt(capNow.from)} onward · ${capNow.spans} amounts in this range`
+                          : `from ${fmt(capNow.from)}`} />
+                    <SummaryCard
+                      label="Capital Rotation"
+                      value={rot.turns != null ? `${rot.turns.toFixed(2)}×` : "—"}
+                      sub={rot.turns == null
+                        ? (capital.length ? "nothing deployed in this range" : "record the capital below")
+                        : `${fmtCcy(rot.attributed)} deployed over ${rot.attributedCount} strateg${rot.attributedCount === 1 ? "y" : "ies"}`}
+                      big />
+                  </div>
+
+                  {/* The working, when the range crossed a change. One number
+                      cannot describe two capital bases, and this is the only
+                      place the arithmetic can be checked. */}
+                  {rot.parts.length > 1 && (
+                    <div className="rounded-xl border border-slate-100 bg-slate-50 px-4 py-3">
+                      <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Rotation by capital period
+                      </p>
+                      <div className="space-y-1">
+                        {rot.parts.map((p) => (
+                          <p key={p.from} className="flex flex-wrap items-baseline justify-between gap-x-3 text-xs text-slate-600">
+                            <span className="tabular-nums">
+                              {fmt(p.from)} → {p.to ? fmt(p.to) : "now"}
+                              <span className="ml-2 text-slate-400">capital {fmtCcy(p.capital)}</span>
+                            </span>
+                            <span className="tabular-nums">
+                              {fmtCcy(p.deployed)} deployed
+                              <strong className="ml-2 text-slate-700">{p.turns.toFixed(2)}×</strong>
+                            </span>
+                          </p>
+                        ))}
+                        <p className="flex items-baseline justify-between gap-x-3 border-t border-slate-200 pt-1 text-xs font-semibold text-slate-700">
+                          <span>added</span>
+                          <span className="tabular-nums">{rot.turns.toFixed(2)}×</span>
+                        </p>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Money put to work before any capital was recorded cannot
+                      be divided by anything, so it is named rather than
+                      folded into the first period -- which would show capital
+                      turning over before it existed. */}
+                  {rot.unattributedCount > 0 && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-800">
+                      {fmtCcy(rot.unattributed)} across {rot.unattributedCount} strateg{rot.unattributedCount === 1 ? "y" : "ies"}
+                      {" "}was deployed before the earliest capital entry, so it is not counted in the rotation.
+                      {capital.length > 0 && <> Record an amount from {fmt(capital[0].from)} or earlier to include it.</>}
+                    </div>
+                  )}
+
+                  <CapitalPanel
+                    periods={capital} form={capForm} setForm={setCapForm}
+                    onSave={saveCapital} onRemove={removeCapital}
+                    busy={capBusy} error={capErr} />
 
                   {/* Per-account bot table */}
                   <div className="rounded-xl border border-slate-100 bg-white p-5 shadow-card">
@@ -1674,13 +1817,110 @@ export default function OptionsAnalysis({ view = "analysis" }) {
 
 
 
-function SummaryCard({ label, value, colored, big }) {
+function SummaryCard({ label, value, colored, big, sub }) {
   const isNeg = colored && typeof value === "string" && value.startsWith("-");
   const valCls = colored ? (isNeg ? "text-red-600" : "text-emerald-600") : "text-slate-800";
   return (
     <div className={`rounded-xl border bg-white p-4 shadow-card ${big ? "border-teal-200" : "border-slate-100"}`}>
       <p className="text-xs font-semibold text-slate-400 uppercase tracking-wide mb-1">{label}</p>
       <p className={`font-extrabold ${big ? "text-2xl" : "text-xl"} ${valCls}`}>{value}</p>
+      {/* What the figure rests on. A capital number with no date beside it
+          is a number nobody can check. */}
+      {sub && <p className="mt-1 text-[11px] leading-tight text-slate-400">{sub}</p>}
+    </div>
+  );
+}
+
+/**
+ * The capital behind the book: what it is now, and what it was.
+ *
+ * Entries are start dates, not ranges. Recording a new amount closes the one
+ * before it automatically, because a period ends where the next begins --
+ * there is no end date to type, and therefore no way to leave a gap that no
+ * strategy belongs to or an overlap where two amounts claim the same day.
+ *
+ * It sits here, beside the rotation it feeds, rather than on a settings page.
+ * The figure has to be kept current for the rotation to mean anything, and a
+ * number edited somewhere nobody looks is a number that goes stale.
+ */
+function CapitalPanel({ periods, form, setForm, onSave, onRemove, busy, error }) {
+  const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
+  const ready = form.effective_from && Number(form.amount) > 0;
+
+  return (
+    <div className="rounded-xl border border-slate-100 bg-white p-5 shadow-card">
+      <h3 className="text-sm font-bold text-slate-700">Capital</h3>
+      <p className="mt-0.5 text-xs text-slate-400">
+        The funds behind the options book. Record a new amount from the day it changed —
+        the amount before it closes on that day by itself.
+      </p>
+
+      {error && (
+        <p className="mt-3 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">{error}</p>
+      )}
+
+      <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-4">
+        <label className="block">
+          <span className="mb-1 block text-[11px] font-semibold text-slate-600">From</span>
+          <input type="date" value={form.effective_from} onChange={set("effective_from")}
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-teal-400 focus:outline-none" />
+        </label>
+        <label className="block">
+          <span className="mb-1 block text-[11px] font-semibold text-slate-600">Amount</span>
+          <input type="number" step="any" min="0" value={form.amount} onChange={set("amount")}
+            placeholder="e.g. 150000"
+            className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm tabular-nums focus:border-teal-400 focus:outline-none" />
+        </label>
+        <label className="block sm:col-span-2">
+          <span className="mb-1 block text-[11px] font-semibold text-slate-600">Note <span className="font-normal text-slate-400">optional</span></span>
+          <div className="flex gap-2">
+            <input type="text" value={form.note} onChange={set("note")}
+              placeholder="what changed"
+              className="w-full rounded-lg border border-slate-200 px-3 py-2 text-sm focus:border-teal-400 focus:outline-none" />
+            <button type="button" onClick={onSave} disabled={busy || !ready}
+              className="shrink-0 rounded-lg bg-teal-600 px-4 py-2 text-sm font-bold text-white transition-colors hover:bg-teal-700 disabled:opacity-50">
+              {busy ? "Saving…" : "Record"}
+            </button>
+          </div>
+        </label>
+      </div>
+
+      {periods.length === 0 ? (
+        <p className="mt-4 text-xs text-slate-400">
+          Nothing recorded yet, so there is nothing to divide by and the rotation is blank.
+        </p>
+      ) : (
+        <div className="mt-4 overflow-x-auto">
+          <table className="w-full min-w-[460px] text-xs">
+            <thead>
+              <tr className="border-b border-slate-200 text-left text-[10px] uppercase tracking-wide text-slate-400">
+                <th className="py-1.5 pr-3 font-semibold">Period</th>
+                <th className="py-1.5 pr-3 text-right font-semibold">Amount</th>
+                <th className="py-1.5 pr-3 font-semibold">Note</th>
+                <th className="py-1.5" />
+              </tr>
+            </thead>
+            <tbody>
+              {periods.map((p) => (
+                <tr key={p.id ?? p.from} className="border-b border-dashed border-slate-100 last:border-0">
+                  <td className="py-2 pr-3 whitespace-nowrap tabular-nums text-slate-600">
+                    {fmt(p.from)} <span className="text-slate-400">→ {p.to ? fmt(p.to) : "now"}</span>
+                  </td>
+                  <td className="py-2 pr-3 text-right font-semibold tabular-nums text-slate-700">{fmtCcy(p.amount)}</td>
+                  <td className="py-2 pr-3 text-slate-500">{p.note || "—"}</td>
+                  <td className="py-2 text-right">
+                    <button type="button" onClick={() => onRemove(p)} disabled={busy}
+                      title="Remove this entry"
+                      className="rounded px-1.5 py-0.5 text-slate-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-40">
+                      ✕
+                    </button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
     </div>
   );
 }
