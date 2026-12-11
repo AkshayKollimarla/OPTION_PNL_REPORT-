@@ -2444,7 +2444,15 @@ function SimulatorInner() {
                   sub={c.part
                     ? (c.part.entry === null
                         ? `underlying ${fmtOpt(c.part.live)} × ${c.part.qty}`
-                        : `${fmtOpt(c.part.live)} now vs ${fmtOpt(c.part.entry)} in × ${c.part.qty}`)
+                        // Both legs quoted at nothing: the spread is at its
+                        // floor and this figure has stopped moving. Said
+                        // plainly, because a number that is final looks
+                        // exactly like one that is merely current -- and
+                        // which it is decides whether there is anything left
+                        // to do about it.
+                        : c.part.settled
+                          ? `spread settled at 0 — ${c.part.entry < 0 ? "credit kept" : "debit lost"} in full × ${c.part.qty}`
+                          : `${fmtOpt(c.part.live)} now vs ${fmtOpt(c.part.entry)} in × ${c.part.qty}`)
                     : (c.at && liveAt ? liveAt.toLocaleTimeString() : null)} />
               ))}
 
