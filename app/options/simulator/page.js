@@ -11,7 +11,7 @@ import { legKey } from "../../../lib/leg-key";
 import OptionChainGrid from "../../../components/OptionChainGrid";
 import SelectedLegsStrip from "../../../components/SelectedLegsStrip";
 import { contractSize, toLots, toQuantity, US_EQUITY_CONTRACT, isAlpacaKey } from "../../../lib/contract-size";
-import { moveWithin, insertByType, carriedOver, clearedForCoin } from "../../../lib/leg-order";
+import { moveWithin, insertByType, carriedOver, clearedForCoin, shouldSizePair } from "../../../lib/leg-order";
 
 const RISK_FREE = 0.05;
 
@@ -742,6 +742,29 @@ function SimulatorInner() {
             next.overrides = { ...(l.overrides || {}), [key]: true };
           }
           return next;
+        }
+        // Typing a quantity on one half of a spread sizes the other half.
+        // Card 0 already seeds every leg, so this is for the cards below it:
+        // a size typed into PUT LONG now reaches PUT SHORT, which is how the
+        // calls have always behaved by virtue of the call long BEING card 0.
+        //
+        // This was tried once and pulled, because it left a leg unable to
+        // hold a size of its own. What makes it hold this time is the
+        // override: the pair is marked as taken over, so neither card 0 nor a
+        // later edit of its partner overwrites a size that was typed in
+        // directly. Type 2 into PUT LONG and both put legs read 2; type 1.7
+        // into PUT SHORT afterwards and it stays 1.7.
+        if (shouldSizePair({ key, typedIdx: idx, otherIdx: i, masterIdx: masterLegIdx,
+                             typedType: prev[idx]?.type, otherType: l.type,
+                             otherOverrides: l.overrides })) {
+          return {
+            ...l,
+            form: { ...l.form, [key]: syncedValueFor(key, value, l.type) },
+            // Taken over as a side, so card 0 stops resizing this half. The
+            // put side you sized by hand should not be reset by a later edit
+            // to the call leg above it.
+            overrides: { ...(l.overrides || {}), [key]: true },
+          };
         }
         if (synced && idx === masterLegIdx && !(l.overrides || {})[key]) {
           const patch = { [key]: syncedValueFor(key, value, l.type) };
