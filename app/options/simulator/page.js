@@ -1695,6 +1695,10 @@ function SimulatorInner() {
       // part-way is exactly when you need to see how far it got.
       setComboEntryLogs((data.log || []).map(l => {
         if (l.step === "venue") return `venue: ${l.paper ? "PAPER" : "LIVE"} ${l.endpoint}`;
+        if (l.step === "hedge-quote") {
+          return `hedge-quote: ${l.label} bid ${l.bid} / ask ${l.ask} (${l.feed})`
+            + ` → limit ${l.limit}, crossing by ${l.crossedBy}`;
+        }
         const parts = [`${l.step}:`, l.label, l.symbol];
         if (l.net != null) parts.push(`x${l.qty} at net ${l.net} (${l.net < 0 ? "credit" : "debit"})`);
         else if (l.side) parts.push(`${l.side} ${l.qty ?? ""} @ ${l.limit ?? "?"}`);
@@ -2329,9 +2333,12 @@ function SimulatorInner() {
       {alpacaRun && (
         <div className={`mx-6 mt-3 rounded-lg border px-4 py-3 text-sm space-y-2 ${
           alpacaRun.ok ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+          : alpacaRun.unhedged ? "border-red-400 bg-red-50 text-red-800"
                        : "border-amber-300 bg-amber-50 text-amber-900"}`}>
           <p className="font-semibold">
-            {alpacaRun.ok ? "Structure opened on Alpaca" : "The run stopped part-way"}
+            {alpacaRun.ok ? "Structure opened on Alpaca"
+             : alpacaRun.unhedged ? "⚠ The options are ON and UNHEDGED"
+             : "The run stopped part-way"}
             <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
               alpacaRun.paper === false
                 ? "bg-red-600 text-white"
