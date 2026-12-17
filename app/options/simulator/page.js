@@ -10,7 +10,7 @@ import { spreadPrices, livePnl, futuresPnl } from "../../../lib/spread-price";
 import { legKey } from "../../../lib/leg-key";
 import OptionChainGrid from "../../../components/OptionChainGrid";
 import SelectedLegsStrip from "../../../components/SelectedLegsStrip";
-import { contractSize, toLots, toQuantity, US_EQUITY_CONTRACT } from "../../../lib/contract-size";
+import { contractSize, toLots, toQuantity, US_EQUITY_CONTRACT, isAlpacaKey } from "../../../lib/contract-size";
 import { moveWithin, insertByType, carriedOver, clearedForCoin } from "../../../lib/leg-order";
 
 const RISK_FREE = 0.05;
@@ -296,6 +296,7 @@ function SimulatorInner() {
   const [executing,     setExecuting]     = useState(false);
   const [executeResult, setExecuteResult] = useState(null);
   const [executeError,  setExecuteError]  = useState(null);
+  const [alpacaRun,     setAlpacaRun]     = useState(null);
 
   // Smart per-leg entry engine (maker-chase options, market futures — same
   // policy as the single-strategy page — all legs placed in parallel).
@@ -893,6 +894,14 @@ function SimulatorInner() {
     if (chainQuotes?.venue === "deribit") return 1;
     return contractSize(accounts.find((a) => String(a.id) === String(selectedAcct)));
   }, [chainQuotes?.venue, accounts, selectedAcct]);
+
+  // Which venue the Execute button will talk to. Decided by the credential --
+  // the exchange column is a reporting label and the US equity account is
+  // deliberately labelled "hyperliquid", so reading it here would send stock
+  // orders to Deribit.
+  const alpacaAcct = useMemo(
+    () => isAlpacaKey(accounts.find((a) => String(a.id) === String(selectedAcct))?.api_key),
+    [accounts, selectedAcct]);
 
   chainTokenRef.current = chainToken;
   quoteRef.current = (optType, strike, expiry) =>
@@ -1630,9 +1639,85 @@ function SimulatorInner() {
     return h.hedged > 0 && h.weighted > 0 ? h.weighted / h.hedged : null;
   }
 
+  // Open the structure on Alpaca.
+  //
+  // Deliberately NOT the Deribit path below. That one works a spread's two legs
+  // together against a net price, re-prices as the book moves and hedges on
+  // Deribit futures -- none of which maps onto a venue that fills each leg on
+  // its own and hedges with the stock. Sharing the code would mean teaching
+  // every step which venue it is on; this way the venue that is already
+  // trading cannot be broken by this one.
+  //
+  // The server does the work: it validates every leg before placing any, goes
+  // longs-then-shorts-then-hedge, and reports what reached the account. All
+  // this does is hand it the structure and show what came back.
+  async function handleExecuteAlpaca() {
+    setExecuteError(null); setExecuteResult(null); setAlpacaRun(null); setComboEntryLogs([]);
+    const token = (legs[0]?.form.token || "").toUpperCase();
+    if (!token) { setExecuteError("Select a coin first."); return; }
+
+    // Only legs with an option quantity. A futures-only leg carries no option
+    // order; its fut_qty still counts towards the hedge below.
+    const payloadLegs = legs
+      .filter(l => parseFloat(l.form.opt_entry_qty))
+      .map(l => ({
+        token: (l.form.token || token).toUpperCase(),
+        expiry: l.form.expiry,
+        options_strike: l.form.options_strike,
+        option_type: l.form.option_type,
+        opt_entry_qty: parseFloat(l.form.opt_entry_qty),
+        // The price the spread is worked at. Each side's two legs are sent as
+        // ONE net-priced order, and this is what that net is built from --
+        // without it there is no spread to work, only two loose legs.
+        opt_entry_price: l.form.opt_entry_price,
+      }));
+    if (!payloadLegs.length) { setExecuteError("No legs with a quantity to place."); return; }
+
+    // One stock order for the whole structure, not one per leg. The legs each
+    // record the hedge the structure needs, so they are summed -- placing a
+    // leg's figure per leg would hedge the same exposure several times over.
+    const futQty = legs.reduce((t, l) => t + (parseFloat(l.form.fut_qty) || 0), 0);
+
+    setExecuting(true);
+    setComboEntryPhase("running");
+    try {
+      const res = await fetch("/api/execute-alpaca", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          account_id: selectedAcct, legs: payloadLegs,
+          fut_token: token, fut_qty: futQty,
+        }),
+      });
+      const data = await res.json();
+      setAlpacaRun(data);
+      // The log is shown whether it worked or not: a run that stopped
+      // part-way is exactly when you need to see how far it got.
+      setComboEntryLogs((data.log || []).map(l => {
+        if (l.step === "venue") return `venue: ${l.paper ? "PAPER" : "LIVE"} ${l.endpoint}`;
+        const parts = [`${l.step}:`, l.label, l.symbol];
+        if (l.net != null) parts.push(`x${l.qty} at net ${l.net} (${l.net < 0 ? "credit" : "debit"})`);
+        else if (l.side) parts.push(`${l.side} ${l.qty ?? ""} @ ${l.limit ?? "?"}`);
+        if (l.step === "plan" && l.steps) parts.push(l.steps.join(" · "));
+        if (l.avg != null) parts.push(`filled @ ${l.avg}`);
+        if (l.status) parts.push(`status ${l.status}`);
+        if (l.note) parts.push(`(${l.note})`);
+        return parts.filter(Boolean).join(" ");
+      }));
+      if (!data.ok) setExecuteError(data.error || "The run did not complete.");
+      setComboEntryPhase("done");
+    } catch (e) {
+      setExecuteError(`Could not reach the server: ${e.message}. Check Alpaca for open orders before trying again.`);
+      setComboEntryPhase("done");
+    } finally {
+      setExecuting(false);
+    }
+  }
+
   async function handleExecute() {
     setExecuteError(null); setExecuteResult(null); setComboEntryLogs([]);
     if (!selectedAcct) { setExecuteError("Select an account first."); return; }
+    if (alpacaAcct) return handleExecuteAlpaca();
     // Lock in the group_id now, before anything else — the auto-close job
     // (created right after execution completes) and any later "Save
     // Strategy" must share the exact same value, or the Monitor page can
@@ -2007,6 +2092,14 @@ function SimulatorInner() {
   }
 
   async function handleExecuteAndAutoClose() {
+    // The auto-close monitor prices against Deribit futures and reads coin
+    // equity from Deribit, so it cannot follow an Alpaca position. Stopping
+    // here places nothing -- better than opening the structure and then
+    // leaving it under a monitor that will never close it.
+    if (alpacaAcct) {
+      setComboAcError("Auto-Close works on Deribit only. Use Execute to place the Alpaca legs, then close them from Positions.");
+      return;
+    }
     if (!(parseFloat(comboTargetPnl) > 0)) { setComboAcError("Enter a Booking PnL Target first."); return; }
     setComboAcError(null);
     setComboAutoCloseAfterEntry(true);
@@ -2193,20 +2286,30 @@ function SimulatorInner() {
           title="Place all legs only — no Booking PnL Target needed. Start the monitor separately whenever you're ready."
           className="rounded-lg bg-slate-700 px-5 py-2 text-sm font-bold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap"
         >
-          {executing && !comboAutoCloseAfterEntry ? `Executing ${legs.length} legs…` : `Execute (${legs.length} legs)`}
+          {executing && !comboAutoCloseAfterEntry
+            ? `Executing ${legs.length} legs…`
+            : alpacaAcct
+              ? `Execute on Alpaca (${legs.length} legs)`
+              : `Execute (${legs.length} legs)`}
         </button>
         <button
           onClick={handleExecuteAndAutoClose}
-          disabled={executing || comboAcStarting || !selectedAcct}
+          disabled={executing || comboAcStarting || !selectedAcct || alpacaAcct}
+          title={alpacaAcct ? "Auto-Close is Deribit only — close an Alpaca position from Positions" : undefined}
           className="rounded-lg bg-orange-600 px-5 py-2 text-sm font-bold text-white hover:bg-orange-700 disabled:opacity-50 transition-colors whitespace-nowrap"
         >
           {executing && comboAutoCloseAfterEntry ? `Executing ${legs.length} legs in parallel…` : comboAcStarting ? "Starting Monitor…" : `⚡ Execute + Auto-Close (${legs.length} legs)`}
         </button>
-        {comboEntryPhase === "running" && (
+        {comboEntryPhase === "running" && !alpacaAcct && (
           <button onClick={cancelComboExecute}
             className="rounded-lg bg-red-600 px-5 py-2 text-sm font-bold text-white shadow hover:bg-red-700 whitespace-nowrap">
             ■ STOP
           </button>
+        )}
+        {executing && alpacaAcct && (
+          <span className="text-xs text-slate-500 whitespace-nowrap">
+            Placing on Alpaca — cannot be stopped from here; cancel on Alpaca if needed.
+          </span>
         )}
         {isEditMode && !comboAcJob?.job && (
           <button
@@ -2222,6 +2325,48 @@ function SimulatorInner() {
 
       {(executeError || comboAcError) && (
         <div className="mx-6 mt-3 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">{executeError || comboAcError}</div>
+      )}
+      {alpacaRun && (
+        <div className={`mx-6 mt-3 rounded-lg border px-4 py-3 text-sm space-y-2 ${
+          alpacaRun.ok ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                       : "border-amber-300 bg-amber-50 text-amber-900"}`}>
+          <p className="font-semibold">
+            {alpacaRun.ok ? "Structure opened on Alpaca" : "The run stopped part-way"}
+            <span className={`ml-2 rounded px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+              alpacaRun.paper === false
+                ? "bg-red-600 text-white"
+                : "bg-slate-200 text-slate-700"}`}>
+              {alpacaRun.paper === false ? "live money" : "paper"}
+            </span>
+          </p>
+          {/* What is actually ON the account. This is the line that matters
+              when the run stopped: those orders are real positions, and
+              clicking Execute again would place the filled ones a second
+              time. */}
+          {alpacaRun.placed?.length > 0 ? (
+            <div className="space-y-0.5">
+              <p className="text-xs font-semibold uppercase tracking-wide opacity-70">
+                On the account now
+              </p>
+              {alpacaRun.placed.map((o, i) => (
+                <div key={i} className="text-xs font-mono">
+                  {o.label}{o.symbol ? ` ${o.symbol}` : ""} x{o.qty}
+                  {o.want != null ? ` — wanted ${o.want}` : ""}
+                  {o.avg != null ? `, filled ${o.avg}` : ", no fill price reported"}
+                  {o.note ? ` — ${o.note}` : ""}
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="text-xs">Nothing reached the account.</p>
+          )}
+          {!alpacaRun.ok && alpacaRun.placed?.length > 0 && (
+            <p className="text-xs font-semibold">
+              Those legs are open. Executing again would place them a second time — close or
+              finish the structure from Positions, or on Alpaca, before re-running.
+            </p>
+          )}
+        </div>
       )}
       {executeResult && comboEntryPhase === "done" && (
         <div className="mx-6 mt-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-700 space-y-1">
