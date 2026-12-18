@@ -11,7 +11,7 @@ import { legKey } from "../../../lib/leg-key";
 import OptionChainGrid from "../../../components/OptionChainGrid";
 import SelectedLegsStrip from "../../../components/SelectedLegsStrip";
 import { contractSize, toLots, toQuantity, US_EQUITY_CONTRACT, isAlpacaKey } from "../../../lib/contract-size";
-import { moveWithin, insertByType, carriedOver, clearedForCoin, shouldSizePair } from "../../../lib/leg-order";
+import { moveWithin, insertByType, carriedOver, clearedForCoin, shouldSizePair, PAIRED } from "../../../lib/leg-order";
 
 const RISK_FREE = 0.05;
 
@@ -749,21 +749,24 @@ function SimulatorInner() {
         // calls have always behaved by virtue of the call long BEING card 0.
         //
         // This was tried once and pulled, because it left a leg unable to
-        // hold a size of its own. What makes it hold this time is the
-        // override: the pair is marked as taken over, so neither card 0 nor a
-        // later edit of its partner overwrites a size that was typed in
-        // directly. Type 2 into PUT LONG and both put legs read 2; type 1.7
-        // into PUT SHORT afterwards and it stays 1.7.
+        // hold a size of its own. What makes it hold now is that the mark
+        // records HOW the size got there: carried in from the pair, or typed
+        // in. Card 0 stops at either, so a side sized on purpose is not reset
+        // from above; only a typed one stops the partner. Type 2 into PUT
+        // LONG and both put legs read 2, then 4 and both read 4; type 1.7
+        // into PUT SHORT and it stays 1.7 however the long is changed after.
         if (shouldSizePair({ key, typedIdx: idx, otherIdx: i, masterIdx: masterLegIdx,
                              typedType: prev[idx]?.type, otherType: l.type,
                              otherOverrides: l.overrides })) {
           return {
             ...l,
             form: { ...l.form, [key]: syncedValueFor(key, value, l.type) },
-            // Taken over as a side, so card 0 stops resizing this half. The
-            // put side you sized by hand should not be reset by a later edit
-            // to the call leg above it.
-            overrides: { ...(l.overrides || {}), [key]: true },
+            // Marked as sized BY ITS PAIR, not by hand. That still stops
+            // card 0 resizing this half -- a side sized on purpose should not
+            // be reset by editing the call leg above it -- while leaving its
+            // partner free to revise it, which a plain `true` did not: it made
+            // the second edit of a pair do nothing.
+            overrides: { ...(l.overrides || {}), [key]: PAIRED },
           };
         }
         if (synced && idx === masterLegIdx && !(l.overrides || {})[key]) {
